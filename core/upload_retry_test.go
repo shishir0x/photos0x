@@ -76,7 +76,7 @@ func sha1UploadTestFileB64(t *testing.T, path string) string {
 // ParseScottyFinalizeToken (field1=varint(2), field2=bytes([0x01])).
 func buildMinimalScottyBody() []byte {
 	return []byte{
-		0x08, 0x02,       // field 1 = varint 2
+		0x08, 0x02, // field 1 = varint 2
 		0x12, 0x01, 0x01, // field 2 = bytes {0x01}
 	}
 }
@@ -193,6 +193,7 @@ func TestUploadFileWithProgress_AcquiresFreshTokenPerAttempt(t *testing.T) {
 	defer srv.Close()
 
 	api := mockUploadAPI(t, srv)
+	api.uploadRetryConfig = &RetryConfig{MaxRetries: 1, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond}
 	tmpFile := writeTempUploadTestFile(t, 512)
 	sha1B64 := sha1UploadTestFileB64(t, tmpFile)
 	fi, _ := os.Stat(tmpFile)
@@ -211,11 +212,10 @@ func TestUploadFileWithProgress_AcquiresFreshTokenPerAttempt(t *testing.T) {
 	}
 }
 
-// ── Retry count is bounded ────────────────────────────────────────────────────
+// ── No retry by default ──────────────────────────────────────────────────────
 
-func TestUploadFileWithProgress_RetryCountBounded(t *testing.T) {
+func TestUploadFileWithProgress_NoRetryByDefault(t *testing.T) {
 	putCalls := int32(0)
-	cfg := DefaultRetryConfig()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
@@ -235,12 +235,11 @@ func TestUploadFileWithProgress_RetryCountBounded(t *testing.T) {
 
 	_, err := api.UploadFileWithProgress(context.Background(), tmpFile, sha1B64, fi.Size(), nil)
 	if err == nil {
-		t.Fatal("expected failure after exhausting retries")
+		t.Fatal("expected failure on first attempt")
 	}
 
-	maxExpected := int32(cfg.MaxRetries + 1)
-	if putCalls > maxExpected {
-		t.Errorf("too many PUT attempts: got %d, max allowed %d", putCalls, maxExpected)
+	if putCalls != 1 {
+		t.Errorf("expected exactly 1 PUT attempt (no retries), got %d", putCalls)
 	}
 }
 
@@ -300,6 +299,7 @@ func TestUploadFileWithProgress_RespectsRetryAfter(t *testing.T) {
 	defer srv.Close()
 
 	api := mockUploadAPI(t, srv)
+	api.uploadRetryConfig = &RetryConfig{MaxRetries: 1, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond}
 	tmpFile := writeTempUploadTestFile(t, 256)
 	sha1B64 := sha1UploadTestFileB64(t, tmpFile)
 	fi, _ := os.Stat(tmpFile)
@@ -410,6 +410,7 @@ func TestUploadLivePhotoComponent_AcquiresFreshTokenPerAttempt(t *testing.T) {
 	defer srv.Close()
 
 	api := mockUploadAPI(t, srv)
+	api.uploadRetryConfig = &RetryConfig{MaxRetries: 1, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond}
 	tmpFile := writeTempUploadTestFile(t, 512)
 	fi, _ := os.Stat(tmpFile)
 	hash := make([]byte, 20)
@@ -494,9 +495,9 @@ func TestBearerToken_RefreshesBeforeExpiry(t *testing.T) {
 	}
 }
 
-// ── Video upload allows at most 2 retries ─────────────────────────────────────
+// ── Video upload does not retry by default ────────────────────────────────────
 
-func TestUploadFileWithProgress_VideoMaxTwoRetries(t *testing.T) {
+func TestUploadFileWithProgress_VideoNoRetryByDefault(t *testing.T) {
 	putCalls := int32(0)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -517,14 +518,11 @@ func TestUploadFileWithProgress_VideoMaxTwoRetries(t *testing.T) {
 
 	_, err := api.UploadFileWithProgress(context.Background(), videoFile, sha1B64, fi.Size(), nil)
 	if err == nil {
-		t.Fatal("expected failure after exhausting retries")
+		t.Fatal("expected failure on first attempt")
 	}
 
-	// 1 initial attempt + 2 retries = 3 attempts total
-	const expectedVideoAttempts = 3
+	const expectedVideoAttempts = 1
 	if putCalls != expectedVideoAttempts {
-		t.Errorf("video upload should make 2 retries (total %d attempts), got %d attempts", expectedVideoAttempts, putCalls)
+		t.Errorf("video upload should not retry (total %d attempt), got %d attempts", expectedVideoAttempts, putCalls)
 	}
 }
-
-

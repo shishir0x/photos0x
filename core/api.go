@@ -404,11 +404,9 @@ func (a *Api) UploadFile(ctx context.Context, filePath string, sha1HashB64 strin
 // both to declare the hash to the server and to create each upload session.
 // fileSize is the exact byte count of the file.
 func (a *Api) UploadFileWithProgress(ctx context.Context, filePath string, sha1HashB64 string, fileSize int64, onProgress UploadProgressCallback) (ScottyFinalizeToken, error) {
-	retryConfig := DefaultRetryConfig()
+	retryConfig := RetryConfig{MaxRetries: 0}
 	if a.uploadRetryConfig != nil {
 		retryConfig = *a.uploadRetryConfig
-	} else if isVideoFile(filePath) {
-		retryConfig.MaxRetries = 2
 	}
 
 	var lastErr error
@@ -486,7 +484,7 @@ func (a *Api) UploadFileWithProgress(ctx context.Context, filePath string, sha1H
 
 		// If the server told us to wait (Retry-After), honour it before the next
 		// attempt rather than using the standard backoff calculation.
-		if retryAfterDelay > 0 {
+		if attempt < retryConfig.MaxRetries && retryAfterDelay > 0 {
 			select {
 			case <-ctx.Done():
 				return ScottyFinalizeToken{}, ctx.Err()
@@ -495,6 +493,9 @@ func (a *Api) UploadFileWithProgress(ctx context.Context, filePath string, sha1H
 		}
 	}
 
+	if retryConfig.MaxRetries == 0 {
+		return ScottyFinalizeToken{}, fmt.Errorf("upload failed: %w", lastErr)
+	}
 	return ScottyFinalizeToken{}, fmt.Errorf("upload failed after %d attempts: %w", retryConfig.MaxRetries+1, lastErr)
 }
 
@@ -634,7 +635,7 @@ func (a *Api) ReconcileLivePhoto(input LivePhotoReconcileRequest) (string, error
 }
 
 func (a *Api) commitSerialized(serializedData []byte) (string, error) {
-	retryConfig := DefaultRetryConfig()
+	retryConfig := RetryConfig{MaxRetries: 0}
 	if a.commitRetryConfig != nil {
 		retryConfig = *a.commitRetryConfig
 	}
@@ -652,6 +653,9 @@ func (a *Api) commitSerialized(serializedData []byte) (string, error) {
 		if !retryable {
 			return "", fmt.Errorf("commit failed after %d attempt(s): %w", attempt+1, lastErr)
 		}
+	}
+	if retryConfig.MaxRetries == 0 {
+		return "", fmt.Errorf("commit failed: %w", lastErr)
 	}
 	return "", fmt.Errorf("commit failed after %d attempts: %w", retryConfig.MaxRetries+1, lastErr)
 }
