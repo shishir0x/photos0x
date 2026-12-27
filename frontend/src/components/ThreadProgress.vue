@@ -43,6 +43,9 @@ const statusConfig = computed(() => {
       if (props.thread.Attempt > 1) {
         return { color: 'text-orange-500', bg: 'bg-orange-500/10', label: `Retry ${props.thread.Attempt - 1}` }
       }
+      if (props.thread.Message.startsWith('Paused')) {
+        return { color: 'text-amber-500', bg: 'bg-amber-500/10', label: 'Paused' }
+      }
       if (props.thread.Message.startsWith('Resuming')) {
         return { color: 'text-emerald-500', bg: 'bg-emerald-500/10', label: 'Resuming' }
       }
@@ -76,7 +79,7 @@ const fileSizeDisplay = computed(() => {
     return null
   }
   const progress = `${formatBytes(props.thread.BytesUploaded)}/${formatBytes(props.thread.BytesTotal)}`
-  if (props.thread.Message.startsWith('Resuming')) {
+  if (props.thread.Message.startsWith('Paused') || props.thread.Message.startsWith('Resuming')) {
     return `${props.thread.Message} (${progress})`
   }
   return progress

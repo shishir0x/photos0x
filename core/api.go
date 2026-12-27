@@ -51,6 +51,7 @@ type Api struct {
 	chunkSize         int64
 	resumeStore       ResumableUploadStore
 	rateLimiter       *UploadRateLimiter
+	pauseWaiter       func(ctx context.Context, offset, total int64) error
 	saver             bool
 	useQuota          bool
 }

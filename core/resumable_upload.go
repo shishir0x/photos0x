@@ -246,6 +246,15 @@ func (a *Api) uploadChunkedWithResume(
 			return ScottyFinalizeToken{}, ctx.Err()
 		}
 
+		// If paused, block here AFTER the last confirmed offset has already been
+		// saved to SQLite so Resume continues seamlessly or a later restart picks
+		// up from this exact byte offset.
+		if a.pauseWaiter != nil {
+			if err := a.pauseWaiter(ctx, offset, fileSize); err != nil {
+				return ScottyFinalizeToken{}, err
+			}
+		}
+
 		end := offset + chunkSize - 1
 		if end >= fileSize {
 			end = fileSize - 1

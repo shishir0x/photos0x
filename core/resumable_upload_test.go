@@ -10,6 +10,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSQLiteResumableUploadStore_CRUD(t *testing.T) {
@@ -319,5 +320,92 @@ func TestUploadChunkedWithResume_OffsetQueryAlreadyComplete(t *testing.T) {
 	after, _ := store.GetResumableUpload(sha1B64, int64(len(payload)), "user@example.com")
 	if after != nil {
 		t.Fatalf("expected session deleted, got %+v", after)
+	}
+}
+
+func TestUploadChunkedWithResume_PauseAndResumeSavesState(t *testing.T) {
+	db, err := OpenDatabase(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDatabase: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	payload := make([]byte, 2560)
+	for i := range payload {
+		payload[i] = byte(i % 199)
+	}
+	tmpFile := writeTempUploadTestFile(t, 0)
+	if err := os.WriteFile(tmpFile, payload, 0o600); err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	sha1B64 := sha1UploadTestFileB64(t, tmpFile)
+
+	var received []byte
+	var chunkCount atomic.Int32
+	pausedCh := make(chan struct{}, 1)
+	scottyBody := buildMinimalScottyBody()
+
+	m := NewUploadManager(NopReporter{}, nil)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			w.Header().Set("X-GUploader-UploadID", "pause-sess-1")
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut:
+			chunk, _ := io.ReadAll(r.Body)
+			received = append(received, chunk...)
+			n := chunkCount.Add(1)
+			if n == 1 {
+				// Trigger pause immediately after chunk 1 completes.
+				m.Pause()
+				select {
+				case pausedCh <- struct{}{}:
+				default:
+				}
+			}
+			if len(received) < len(payload) {
+				w.Header().Set("Range", fmt.Sprintf("bytes=0-%d", len(received)-1))
+				w.WriteHeader(http.StatusPermanentRedirect)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(scottyBody)
+		}
+	}))
+	defer srv.Close()
+
+	store := NewSQLiteResumableUploadStore(db)
+	api := mockUploadAPI(t, srv)
+	api.accountEmail = "user@example.com"
+	api.chunkSize = 1024
+	api.resumeStore = store
+	api.pauseWaiter = func(ctx context.Context, offset, total int64) error {
+		return m.waitIfPausedDuringUpload(ctx, 0, tmpFile, offset, total)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, uploadErr := api.UploadFileWithProgress(context.Background(), tmpFile, sha1B64, int64(len(payload)), nil)
+		done <- uploadErr
+	}()
+
+	<-pausedCh
+	// Wait briefly to confirm chunk 2 is NOT sent while paused and SQLite holds offset 1024.
+	time.Sleep(50 * time.Millisecond)
+	if chunkCount.Load() != 1 {
+		t.Fatalf("expected upload to pause after chunk 1, but %d chunks were sent", chunkCount.Load())
+	}
+	saved, err := store.GetResumableUpload(sha1B64, int64(len(payload)), "user@example.com")
+	if err != nil || saved == nil || saved.BytesUploaded != 1024 {
+		t.Fatalf("expected SQLite state saved at 1024 while paused, got (%+v, %v)", saved, err)
+	}
+
+	m.Resume()
+	if err := <-done; err != nil {
+		t.Fatalf("upload after resume failed: %v", err)
+	}
+	if !bytes.Equal(received, payload) {
+		t.Fatalf("reassembled payload mismatch: got %d bytes, want %d bytes", len(received), len(payload))
 	}
 }

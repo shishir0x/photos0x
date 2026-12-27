@@ -120,6 +120,33 @@ func (m *UploadManager) waitIfPaused(workerID int) {
 	m.pauseMu.Unlock()
 }
 
+// waitIfPausedDuringUpload pauses a chunked upload between confirmed chunks so
+// the SQLite resume offset is already persisted. It unblocks on Resume, batch
+// Cancel, or per-file context cancellation.
+func (m *UploadManager) waitIfPausedDuringUpload(ctx context.Context, workerID int, filePath string, offset, total int64) error {
+	m.pauseMu.Lock()
+	defer m.pauseMu.Unlock()
+	for m.paused && !m.isCancelled() && ctx.Err() == nil {
+		m.reporter.ThreadStatus(ThreadStatus{
+			WorkerID:      workerID,
+			Status:        "uploading",
+			FilePath:      filePath,
+			FileName:      filepath.Base(filePath),
+			Message:       fmt.Sprintf("Paused at %s (state saved)", formatByteCount(offset)),
+			BytesUploaded: offset,
+			BytesTotal:    total,
+		})
+		m.pauseCond.Wait()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if m.isCancelled() {
+		return context.Canceled
+	}
+	return nil
+}
+
 func (m *UploadManager) Cancel() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -145,6 +172,11 @@ func (m *UploadManager) CancelWorker(workerID int) bool {
 				m.cancelledByUser.Store(p, true)
 			}
 			active.cancel()
+			m.pauseMu.Lock()
+			if m.pauseCond != nil {
+				m.pauseCond.Broadcast()
+			}
+			m.pauseMu.Unlock()
 			return true
 		}
 	}
@@ -171,6 +203,11 @@ func (m *UploadManager) CancelFile(filePath string) bool {
 			m.cancelledByUser.Store(p, true)
 		}
 		matchedWorker.cancel()
+		m.pauseMu.Lock()
+		if m.pauseCond != nil {
+			m.pauseCond.Broadcast()
+		}
+		m.pauseMu.Unlock()
 		return true
 	}
 	return false
@@ -1023,6 +1060,11 @@ func (m *UploadManager) processWorkerItem(
 		case <-watcherDone:
 		}
 	}()
+
+	api.pauseWaiter = func(waitCtx context.Context, offset, total int64) error {
+		return m.waitIfPausedDuringUpload(waitCtx, workerID, path, offset, total)
+	}
+	defer func() { api.pauseWaiter = nil }()
 
 	isLivePhoto := item.Kind == UploadWorkLivePhoto
 	mediaKey, skipped, err := uploadWorkItem(ctx, api, item, opts, workerID, m.reporter)
