@@ -78,11 +78,13 @@ func runGUI() {
 	window := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 		Title:               title,
 		Frameless:           false,
-		Width:               400,
-		Height:              600,
+		Width:               420,
+		Height:              620,
+		MinWidth:            380,
+		MinHeight:           540,
 		EnableFileDrop:      true,
-		DisableResize:       true,
-		MaximiseButtonState: application.ButtonDisabled,
+		DisableResize:       false,
+		MaximiseButtonState: application.ButtonEnabled,
 		BackgroundType:      application.BackgroundTypeTranslucent,
 		Mac: application.MacWindow{
 			InvisibleTitleBarHeight: 0,
@@ -106,6 +108,9 @@ func runGUI() {
 			Folders:         folders,
 			IntervalMinutes: cfg.IntervalMinutes,
 		})
+	})
+	autoBackupManager.SetOnScanComplete(func(newFiles int) {
+		wailsApp.Event.Emit("autoBackupScanComplete", newFiles)
 	})
 
 	// Start the watcher/scheduler now if auto-backup was already enabled at launch.

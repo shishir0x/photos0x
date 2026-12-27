@@ -5,6 +5,7 @@ import { Progress } from "./components/ui/progress"
 import { ScrollArea } from "./components/ui/scroll-area"
 import ThreadProgress from "./components/ThreadProgress.vue"
 import { uploadManager } from './utils/UploadManager'
+import { formatBytes } from '@/lib/utils'
 import { X, Clock, Zap, FolderPlus, AlertTriangle, Play, Pause } from '@lucide/vue'
 
 const { state } = uploadManager
@@ -45,15 +46,6 @@ const progressPercent = computed(() => {
   const filePercent = Math.floor((state.uploadedFiles / state.totalFiles) * 100)
   return Math.min(99, Math.max(0, filePercent))
 })
-
-// Format bytes to human readable
-function formatBytes(bytes: number, decimals = 1): string {
-  if (bytes === 0) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(decimals)) + ' ' + sizes[i]
-}
 
 // Format speed
 const speedDisplay = computed(() => {

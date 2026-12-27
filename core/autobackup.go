@@ -7,22 +7,28 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 const (
 	defaultAutoBackupInterval = 15 * time.Minute
+	watcherDebounceDelay      = 2 * time.Second
 )
 
-// AutoBackupManager periodically scans configured folders and triggers automatic
-// uploads of newly added or changed media files through UploadManager.
+// AutoBackupManager periodically scans configured folders, watches them for
+// filesystem changes via fsnotify, and triggers automatic uploads of newly
+// added or changed media files through UploadManager.
 type AutoBackupManager struct {
 	uploadManager  *UploadManager
 	logger         *slog.Logger
 	history        *AutoBackupHistory
 	onStatusChange func(bool, []string)
+	onScanComplete func(int)
 
 	mu       sync.Mutex
 	ticker   *time.Ticker
+	watcher  *fsnotify.Watcher
 	stopCh   chan struct{}
 	running  bool
 	scanning bool
@@ -62,7 +68,16 @@ func cleanMonitoredFolders(folders []string) []string {
 	return cleaned
 }
 
-// Start begins periodic scanning of configured backup folders and immediately runs an initial scan. Idempotent.
+// SetOnScanComplete registers an optional callback invoked after each scan
+// completes, reporting the number of new files queued.
+func (m *AutoBackupManager) SetOnScanComplete(fn func(newFiles int)) {
+	m.mu.Lock()
+	m.onScanComplete = fn
+	m.mu.Unlock()
+}
+
+// Start begins periodic scanning and fsnotify watching of configured backup
+// folders, and immediately runs an initial scan. Idempotent.
 func (m *AutoBackupManager) Start() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -83,21 +98,51 @@ func (m *AutoBackupManager) Start() error {
 		interval = time.Duration(cfg.IntervalMinutes) * time.Minute
 	}
 
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		m.logger.Warn("auto-backup: failed to create fsnotify watcher, using periodic scan only", "err", err)
+		watcher = nil
+	} else {
+		exclude := currentConfig().Preferences.ExcludePattern
+		for _, folder := range folders {
+			m.watchTree(watcher, folder, exclude)
+		}
+	}
+
 	m.ticker = time.NewTicker(interval)
+	m.watcher = watcher
 	m.stopCh = make(chan struct{})
 	m.running = true
 
 	go m.loop()
 	go m.scanFolders(folders)
 
-	m.logger.Info("auto-backup: started", "folders", folders, "interval", interval)
+	m.logger.Info("auto-backup: started", "folders", folders, "interval", interval, "watching", watcher != nil)
 	if m.onStatusChange != nil {
 		m.onStatusChange(true, folders)
 	}
 	return nil
 }
 
-// Stop shuts down periodic scanning cleanly. Idempotent.
+func (m *AutoBackupManager) watchTree(watcher *fsnotify.Watcher, root string, excludePattern string) {
+	if watcher == nil {
+		return
+	}
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		if excludePattern != "" && d.Name() == excludePattern {
+			return filepath.SkipDir
+		}
+		if addErr := watcher.Add(path); addErr != nil {
+			m.logger.Warn("auto-backup: failed to watch directory", "path", path, "err", addErr)
+		}
+		return nil
+	})
+}
+
+// Stop shuts down periodic scanning and filesystem watching cleanly. Idempotent.
 func (m *AutoBackupManager) Stop() {
 	m.mu.Lock()
 	if !m.running {
@@ -113,6 +158,10 @@ func (m *AutoBackupManager) Stop() {
 	if m.ticker != nil {
 		m.ticker.Stop()
 		m.ticker = nil
+	}
+	if m.watcher != nil {
+		_ = m.watcher.Close()
+		m.watcher = nil
 	}
 	m.mu.Unlock()
 
@@ -152,10 +201,11 @@ func (m *AutoBackupManager) TriggerScan() {
 	}
 }
 
-// loop runs the periodic scanning interval.
+// loop runs the periodic scanning interval and fsnotify debounced watcher.
 func (m *AutoBackupManager) loop() {
 	m.mu.Lock()
 	ticker := m.ticker
+	watcher := m.watcher
 	stopCh := m.stopCh
 	m.mu.Unlock()
 
@@ -163,11 +213,73 @@ func (m *AutoBackupManager) loop() {
 		return
 	}
 
+	var watchEvents <-chan fsnotify.Event
+	var watchErrors <-chan error
+	if watcher != nil {
+		watchEvents = watcher.Events
+		watchErrors = watcher.Errors
+	}
+
+	var debounceTimer *time.Timer
+	var debounceC <-chan time.Time
+	stopDebounce := func() {
+		if debounceTimer != nil {
+			if !debounceTimer.Stop() {
+				select {
+				case <-debounceTimer.C:
+				default:
+				}
+			}
+			debounceC = nil
+		}
+	}
+	resetDebounce := func() {
+		if debounceTimer == nil {
+			debounceTimer = time.NewTimer(watcherDebounceDelay)
+			debounceC = debounceTimer.C
+		} else {
+			stopDebounce()
+			debounceTimer.Reset(watcherDebounceDelay)
+			debounceC = debounceTimer.C
+		}
+	}
+	defer stopDebounce()
+
 	for {
 		select {
 		case <-stopCh:
 			return
 		case <-ticker.C:
+			cfg := currentConfig().AutoBackup
+			folders := cleanMonitoredFolders(cfg.Folders)
+			if len(folders) > 0 {
+				m.scanFolders(folders)
+			}
+		case ev, ok := <-watchEvents:
+			if !ok {
+				watchEvents = nil
+				continue
+			}
+			if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename) == 0 {
+				continue
+			}
+			if isTemporaryDownloadFile(ev.Name) {
+				continue
+			}
+			if ev.Op&fsnotify.Create != 0 {
+				if info, err := os.Stat(ev.Name); err == nil && info.IsDir() {
+					m.watchTree(watcher, ev.Name, currentConfig().Preferences.ExcludePattern)
+				}
+			}
+			resetDebounce()
+		case err, ok := <-watchErrors:
+			if !ok {
+				watchErrors = nil
+				continue
+			}
+			m.logger.Warn("auto-backup: watcher error", "err", err)
+		case <-debounceC:
+			debounceC = nil
 			cfg := currentConfig().AutoBackup
 			folders := cleanMonitoredFolders(cfg.Folders)
 			if len(folders) > 0 {
@@ -194,8 +306,24 @@ func (m *AutoBackupManager) scanFolders(folders []string) {
 		m.mu.Unlock()
 	}()
 
+	notifyScanComplete := func(count int) {
+		m.mu.Lock()
+		cb := m.onScanComplete
+		m.mu.Unlock()
+		if cb != nil {
+			cb(count)
+		}
+	}
+
+	if m.uploadManager != nil && m.uploadManager.IsRunning() {
+		m.logger.Info("auto-backup: upload already in progress, skipping scan dispatch")
+		notifyScanComplete(0)
+		return
+	}
+
 	folders = cleanMonitoredFolders(folders)
 	if len(folders) == 0 {
+		notifyScanComplete(0)
 		return
 	}
 
@@ -248,10 +376,12 @@ func (m *AutoBackupManager) scanFolders(folders []string) {
 
 	if len(readyPaths) == 0 {
 		m.logger.Info("auto-backup: scan completed, no new files")
+		notifyScanComplete(0)
 		return
 	}
 
 	m.logger.Info("auto-backup: scan completed", "newFiles", len(readyPaths))
+	notifyScanComplete(len(readyPaths))
 
 	if m.uploadManager == nil {
 		m.logger.Warn("auto-backup: upload manager is nil; pending files not uploaded")

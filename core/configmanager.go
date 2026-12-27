@@ -38,8 +38,9 @@ type Preferences struct {
 	PairLivePhotos                bool   `json:"pairLivePhotos" koanf:"pair_live_photos"`
 	SkipIncompleteLivePhotos      bool   `json:"skipIncompleteLivePhotos" koanf:"skip_incomplete_live_photos"`
 	UpdateExistingPhotosToLive    bool   `json:"updateExistingPhotosToLive" koanf:"update_existing_photos_to_live"`
-	UploadThreads                 int    `json:"uploadThreads" koanf:"upload_threads"`
-	DeleteFromHost                bool   `json:"deleteFromHost" koanf:"delete_from_host"`
+	UploadThreads                 int     `json:"uploadThreads" koanf:"upload_threads"`
+	MaxUploadSpeedMBps            float64 `json:"maxUploadSpeedMBps" koanf:"max_upload_speed_mbps"`
+	DeleteFromHost                bool    `json:"deleteFromHost" koanf:"delete_from_host"`
 	DisableUnsupportedFilesFilter bool   `json:"disableUnsupportedFilesFilter" koanf:"disable_unsupported_files_filter"`
 	SetDateFromFilename           bool   `json:"setDateFromFilename" koanf:"set_date_from_filename"`
 	ExcludePattern                string `json:"excludePattern" koanf:"exclude_pattern"`
@@ -228,6 +229,48 @@ func (g *ConfigManager) SetUploadThreads(uploadThreads int) {
 	updateAppConfig(func(config *Config) {
 		config.Preferences.UploadThreads = uploadThreads
 	})
+}
+
+func (g *ConfigManager) GetMaxUploadSpeedMBps() float64 {
+	ensureConfigLoaded()
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return AppConfig.Preferences.MaxUploadSpeedMBps
+}
+
+func (g *ConfigManager) SetMaxUploadSpeedMBps(mbps float64) {
+	if mbps < 0 {
+		mbps = 0
+	}
+	updateAppConfig(func(config *Config) {
+		config.Preferences.MaxUploadSpeedMBps = mbps
+	})
+}
+
+// GetResumableUploadCount returns the number of saved partial upload sessions in SQLite.
+func (g *ConfigManager) GetResumableUploadCount() (int, error) {
+	db, err := GetAppDatabase()
+	if err != nil {
+		return 0, err
+	}
+	return NewSQLiteResumableUploadStore(db).CountResumableUploads()
+}
+
+// ClearResumableUploads deletes saved partial upload sessions when no upload is running.
+func (g *ConfigManager) ClearResumableUploads() (int64, error) {
+	if IsAnyUploadRunning() {
+		return 0, fmt.Errorf("cannot clear partial uploads while an upload is in progress")
+	}
+	db, err := GetAppDatabase()
+	if err != nil {
+		return 0, err
+	}
+	return NewSQLiteResumableUploadStore(db).ClearAllResumableUploads()
+}
+
+// PreviewBackupFolder performs a read-only dry-run scan of folderPath.
+func (g *ConfigManager) PreviewBackupFolder(folderPath string) (BackupPreviewResult, error) {
+	return PreviewBackupFolder(folderPath)
 }
 
 func (g *ConfigManager) SetAlbumName(albumName string) {

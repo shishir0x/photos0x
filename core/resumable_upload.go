@@ -106,6 +106,29 @@ func (s *SQLiteResumableUploadStore) DeleteResumableUpload(sha1B64 string, fileS
 	return err
 }
 
+// CountResumableUploads returns the number of saved partial upload sessions.
+func (s *SQLiteResumableUploadStore) CountResumableUploads() (int, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	var count int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM resumable_uploads;`).Scan(&count)
+	return count, err
+}
+
+// ClearAllResumableUploads removes all saved partial upload sessions and returns
+// the number of rows deleted.
+func (s *SQLiteResumableUploadStore) ClearAllResumableUploads() (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	res, err := s.db.Exec(`DELETE FROM resumable_uploads;`)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func (a *Api) effectiveChunkSize() int64 {
 	if a.chunkSize > 0 {
 		return a.chunkSize
@@ -190,7 +213,7 @@ func (a *Api) uploadChunkedWithResume(
 
 	// Acquire a new upload session if none could be resumed.
 	if uploadToken == "" {
-		tok, err := a.GetUploadToken(sha1HashB64, fileSize)
+		tok, err := a.GetUploadTokenContext(ctx, sha1HashB64, fileSize)
 		if err != nil {
 			return ScottyFinalizeToken{}, fmt.Errorf("failed to acquire upload token: %w", err)
 		}
@@ -284,13 +307,16 @@ func (a *Api) uploadChunkedWithResume(
 // queryUploadOffset asks the Scotty server how many bytes have been received
 // for an existing upload session using Content-Range: bytes */<fileSize>.
 func (a *Api) queryUploadOffset(ctx context.Context, uploadURL string, fileSize int64) (int64, *ScottyFinalizeToken, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, http.NoBody)
+	reqCtx, cancel := withMetadataTimeout(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, uploadURL, http.NoBody)
 	if err != nil {
 		return 0, nil, false, fmt.Errorf("error creating offset query request: %w", err)
 	}
 	req.ContentLength = 0
 
-	bearerToken, err := a.BearerToken()
+	bearerToken, err := a.BearerTokenContext(reqCtx)
 	if err != nil {
 		return 0, nil, false, fmt.Errorf("failed to get bearer token: %w", err)
 	}
@@ -342,13 +368,14 @@ func (a *Api) doChunkUploadRequest(
 	end int64,
 	fileSize int64,
 ) (*ScottyFinalizeToken, int64, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, io.NopCloser(reader))
+	limitedReader := newRateLimitedReader(ctx, reader, a.rateLimiter)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, io.NopCloser(limitedReader))
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("error creating chunk request: %w", err)
 	}
 	req.ContentLength = chunkLen
 
-	bearerToken, err := a.BearerToken()
+	bearerToken, err := a.BearerTokenContext(ctx)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("failed to get bearer token: %w", err)
 	}
@@ -392,4 +419,17 @@ func (a *Api) doChunkUploadRequest(
 	}
 
 	return nil, 0, false, fmt.Errorf("chunk upload failed with status %d: %s", resp.StatusCode, bodyStr)
+}
+
+func formatByteCount(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
 }

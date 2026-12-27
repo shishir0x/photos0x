@@ -4,6 +4,7 @@ import type { ThreadStatus } from '../utils/UploadManager'
 import { Progress } from '@/components/ui/progress'
 import { X } from '@lucide/vue'
 import { uploadManager } from '../utils/UploadManager'
+import { formatBytes } from '@/lib/utils'
 
 const props = defineProps<{
   thread: ThreadStatus
@@ -42,6 +43,9 @@ const statusConfig = computed(() => {
       if (props.thread.Attempt > 1) {
         return { color: 'text-orange-500', bg: 'bg-orange-500/10', label: `Retry ${props.thread.Attempt - 1}` }
       }
+      if (props.thread.Message.startsWith('Resuming')) {
+        return { color: 'text-emerald-500', bg: 'bg-emerald-500/10', label: 'Resuming' }
+      }
       return { color: 'text-blue-500', bg: 'bg-blue-500/10', label: 'Uploading' }
     case 'hashing':
       return { color: 'text-cyan-500', bg: 'bg-cyan-500/10', label: 'Hashing' }
@@ -64,14 +68,6 @@ const uploadPercent = computed(() => {
   return Math.min(100, Math.max(0, Math.round((props.thread.BytesUploaded / props.thread.BytesTotal) * 100)))
 })
 
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i]
-}
-
 const fileSizeDisplay = computed(() => {
   if (props.thread.Status === 'finalizing') {
     return props.thread.Message || 'Committing...'
@@ -79,7 +75,11 @@ const fileSizeDisplay = computed(() => {
   if (props.thread.Status !== 'uploading' || !props.thread.BytesTotal) {
     return null
   }
-  return `${formatBytes(props.thread.BytesUploaded)}/${formatBytes(props.thread.BytesTotal)}`
+  const progress = `${formatBytes(props.thread.BytesUploaded)}/${formatBytes(props.thread.BytesTotal)}`
+  if (props.thread.Message.startsWith('Resuming')) {
+    return `${props.thread.Message} (${progress})`
+  }
+  return progress
 })
 
 const statusMessage = computed(() => props.thread.Message.replace(/^Error:\s*/, ''))
@@ -94,7 +94,7 @@ const statusMessage = computed(() => props.thread.Message.replace(/^Error:\s*/, 
         :src="thread.Thumbnail"
         alt=""
         class="size-6 rounded object-cover shrink-0 border border-border/60"
-      />
+      >
       <span 
         :class="[
           'text-[10px] font-medium px-1.5 py-0.5 rounded shrink-0',

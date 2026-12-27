@@ -11,8 +11,11 @@ import {
     TooltipContent,
     TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { Info, FolderPlus, Trash2, RefreshCw } from '@lucide/vue'
+import { Info, FolderPlus, Trash2, RefreshCw, Search } from '@lucide/vue'
 import { toast } from 'vue-sonner'
+import type { BackupPreviewResult } from '../bindings/app/core/models'
+import { formatBytes } from '@/lib/utils'
+import { uploadManager } from './utils/UploadManager'
 
 import {
     NumberField,
@@ -35,9 +38,10 @@ interface Settings {
     disableUnsupportedFilesFilter: boolean
     setDateFromFilename: boolean
     uploadThreads: number
+    maxUploadSpeedMBps: number
 }
 
-type BooleanSetting = Exclude<keyof Settings, 'proxy' | 'uploadThreads'>
+type BooleanSetting = Exclude<keyof Settings, 'proxy' | 'uploadThreads' | 'maxUploadSpeedMBps'>
 
 const settings = ref<Settings>({
     proxy: '',
@@ -51,7 +55,8 @@ const settings = ref<Settings>({
     deleteFromHost: false,
     disableUnsupportedFilesFilter: false,
     setDateFromFilename: false,
-    uploadThreads: 0
+    uploadThreads: 0,
+    maxUploadSpeedMBps: 0
 })
 const isHydrating = ref(true)
 
@@ -90,12 +95,15 @@ onMounted(async () => {
             deleteFromHost: config.deleteFromHost || false,
             disableUnsupportedFilesFilter: config.disableUnsupportedFilesFilter || false,
             setDateFromFilename: config.setDateFromFilename || false,
-            uploadThreads: config.uploadThreads || 1
+            uploadThreads: config.uploadThreads || 1,
+            maxUploadSpeedMBps: config.maxUploadSpeedMBps || 0
         }
     } finally {
         await nextTick()
         isHydrating.value = false
     }
+
+    await refreshResumableCount()
 
     // Load auto-backup config
     try {
@@ -132,8 +140,8 @@ async function addFolder() {
         if (autoBackupEnabled.value) {
             Events.Emit('restartAutoBackup', null)
         }
-    } catch (e: any) {
-        addFolderError.value = e?.message || String(e)
+    } catch (e: unknown) {
+        addFolderError.value = e instanceof Error ? e.message : String(e)
     }
 }
 
@@ -144,7 +152,7 @@ async function removeFolder(path: string) {
         if (autoBackupEnabled.value) {
             Events.Emit('restartAutoBackup', null)
         }
-    } catch (e: any) {
+    } catch (e: unknown) {
         console.error('Failed to remove backup folder:', e)
     }
 }
@@ -233,6 +241,80 @@ watch(() => settings.value.uploadThreads, async (newValue) => {
         await ConfigManager.SetUploadThreads(newValue)
     }
 })
+
+watch(() => settings.value.maxUploadSpeedMBps, async (newValue) => {
+    if (isHydrating.value) return
+    const val = Number(newValue)
+    if (Number.isNaN(val) || val < 0) {
+        settings.value.maxUploadSpeedMBps = 0
+    } else {
+        await ConfigManager.SetMaxUploadSpeedMBps(val)
+    }
+})
+
+// ── Partial Upload Sessions ──────────────────────────────────────────────────
+const resumableCount = ref(0)
+const confirmClearResumable = ref(false)
+const clearingResumable = ref(false)
+
+async function refreshResumableCount() {
+    try {
+        resumableCount.value = await ConfigManager.GetResumableUploadCount()
+    } catch {
+        resumableCount.value = 0
+    }
+}
+
+async function handleClearResumable() {
+    if (uploadManager.state.isUploading) {
+        toast.warning('Cannot clear partial uploads while an upload is in progress')
+        return
+    }
+    if (!confirmClearResumable.value) {
+        confirmClearResumable.value = true
+        return
+    }
+    clearingResumable.value = true
+    try {
+        const deleted = await ConfigManager.ClearResumableUploads()
+        confirmClearResumable.value = false
+        await refreshResumableCount()
+        toast.success(`Cleared ${deleted} partial upload session${deleted === 1 ? '' : 's'}`)
+    } catch (e: unknown) {
+        toast.error('Failed to clear partial uploads', {
+            description: e instanceof Error ? e.message : String(e),
+        })
+    } finally {
+        clearingResumable.value = false
+    }
+}
+
+// ── Dry-Run Backup Preview ───────────────────────────────────────────────────
+const previewLoading = ref(false)
+const previewResult = ref<BackupPreviewResult | null>(null)
+const previewError = ref('')
+
+async function runBackupPreview() {
+    previewError.value = ''
+    try {
+        const chosen = await Dialogs.OpenFile({
+            Title: 'Select Folder to Preview Backup',
+            CanChooseDirectories: true,
+            CanChooseFiles: false,
+            AllowsMultipleSelection: false,
+        })
+        if (!chosen) return
+        const folderPath = Array.isArray(chosen) ? chosen[0] : chosen
+        if (!folderPath || typeof folderPath !== 'string') return
+
+        previewLoading.value = true
+        previewResult.value = await ConfigManager.PreviewBackupFolder(folderPath)
+    } catch (e: unknown) {
+        previewError.value = e instanceof Error ? e.message : String(e)
+    } finally {
+        previewLoading.value = false
+    }
+}
 
 watch(autoBackupEnabled, async (newValue) => {
     if (autoBackupHydrating.value) return
@@ -454,6 +536,57 @@ watch(autoBackupEnabled, async (newValue) => {
         placeholder="Proxy URL (optional)"
       />
     </div>
+    <div class="flex items-center justify-between gap-2">
+      <div>
+        <Label
+          for="max-speed"
+          class="cursor-pointer"
+        >Max Upload Speed (MB/s)</Label>
+        <p class="text-[11px] text-muted-foreground">0 = Unlimited</p>
+      </div>
+      <Input
+        id="max-speed"
+        v-model.number="settings.maxUploadSpeedMBps"
+        type="number"
+        min="0"
+        step="0.5"
+        class="w-24 text-right tabular-nums"
+      />
+    </div>
+
+    <!-- ── Partial Uploads section ─────────────────────────────────────── -->
+    <div class="mt-2 border-t pt-3 flex flex-col gap-2">
+      <div class="flex items-center justify-between text-xs">
+        <div>
+          <span class="font-semibold text-sm">Partial Uploads</span>
+          <p class="text-muted-foreground">
+            {{ resumableCount }} saved resumable session{{ resumableCount === 1 ? '' : 's' }}
+          </p>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <Button
+            v-if="confirmClearResumable"
+            type="button"
+            variant="ghost"
+            size="sm"
+            class="h-7 px-2 text-xs"
+            @click="confirmClearResumable = false"
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            :variant="confirmClearResumable ? 'destructive' : 'outline'"
+            size="sm"
+            class="h-7 px-2.5 text-xs"
+            :disabled="resumableCount === 0 || clearingResumable || uploadManager.state.isUploading"
+            @click="handleClearResumable"
+          >
+            {{ confirmClearResumable ? `Confirm Clear (${resumableCount})` : 'Clear Stale' }}
+          </Button>
+        </div>
+      </div>
+    </div>
 
     <!-- ── Auto Backup section ─────────────────────────────────────────── -->
     <div class="mt-3 border-t pt-3 flex flex-col gap-2.5">
@@ -513,17 +646,56 @@ watch(autoBackupEnabled, async (newValue) => {
       <p v-else class="text-xs text-muted-foreground">No backup folders configured yet.</p>
 
       <!-- Add folder button -->
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        class="w-full gap-1.5 cursor-pointer text-xs"
-        @click="addFolder"
-      >
-        <FolderPlus class="size-4" />
-        Add Backup Folder
-      </Button>
+      <div class="flex gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          class="flex-1 gap-1.5 cursor-pointer text-xs"
+          @click="addFolder"
+        >
+          <FolderPlus class="size-4" />
+          Add Backup Folder
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          class="gap-1.5 cursor-pointer text-xs"
+          :disabled="previewLoading"
+          @click="runBackupPreview"
+        >
+          <Search class="size-3.5" />
+          {{ previewLoading ? 'Scanning...' : 'Preview' }}
+        </Button>
+      </div>
       <p v-if="addFolderError" class="mt-1 text-xs text-destructive">{{ addFolderError }}</p>
+      <p v-if="previewError" class="mt-1 text-xs text-destructive">{{ previewError }}</p>
+
+      <!-- Dry-run preview summary -->
+      <div
+        v-if="previewResult"
+        class="rounded-md border bg-muted/40 p-2.5 text-xs space-y-1"
+      >
+        <div class="flex items-center justify-between font-medium">
+          <span class="truncate" :title="previewResult.folder">Dry-Run: {{ previewResult.folder }}</span>
+          <button
+            type="button"
+            class="text-muted-foreground hover:text-foreground ml-2 shrink-0"
+            @click="previewResult = null"
+          >
+            ×
+          </button>
+        </div>
+        <div class="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+          <span>Total files: <strong class="text-foreground">{{ previewResult.totalFiles }}</strong></span>
+          <span>Supported: <strong class="text-foreground">{{ previewResult.supportedFiles }}</strong></span>
+          <span>Already backed up: <strong class="text-foreground">{{ previewResult.alreadyBackedUp }}</strong></span>
+          <span>New to upload: <strong class="text-primary">{{ previewResult.newFiles }}</strong></span>
+          <span>Unsupported: <strong class="text-foreground">{{ previewResult.unsupportedFiles }}</strong></span>
+          <span>Est. size: <strong class="text-foreground">{{ formatBytes(previewResult.estimatedUploadBytes) }}</strong></span>
+        </div>
+      </div>
     </div>
   </div>
 </template>

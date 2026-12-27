@@ -9,6 +9,7 @@ type UploadOptions struct {
 	Recursive                     bool
 	ExcludePattern                string
 	Threads                       int
+	MaxUploadSpeedMBps            float64
 	ForceUpload                   bool
 	DeleteFromHost                bool
 	DisableUnsupportedFilesFilter bool
@@ -38,13 +39,15 @@ type UploadOptions struct {
 func (c Preferences) UploadOptions() UploadOptions {
 	return UploadOptions{
 		Api: ApiOptions{
-			Proxy:    c.Proxy,
-			Saver:    c.Saver,
-			UseQuota: c.UseQuota,
+			Proxy:              c.Proxy,
+			Saver:              c.Saver,
+			UseQuota:           c.UseQuota,
+			MaxUploadSpeedMBps: c.MaxUploadSpeedMBps,
 		},
 		Recursive:                     c.Recursive,
 		ExcludePattern:                c.ExcludePattern,
 		Threads:                       c.UploadThreads,
+		MaxUploadSpeedMBps:            c.MaxUploadSpeedMBps,
 		ForceUpload:                   c.ForceUpload,
 		DeleteFromHost:                c.DeleteFromHost,
 		DisableUnsupportedFilesFilter: c.DisableUnsupportedFilesFilter,

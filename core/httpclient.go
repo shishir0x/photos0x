@@ -2,6 +2,7 @@ package core
 
 import (
 	"compress/gzip"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"math/rand"
@@ -27,6 +28,14 @@ func (e *PermanentUploadError) Error() string {
 func NewHTTPClientWithProxy(proxyURLStr string) (*http.Client, error) {
 	// Create the base transport with default values
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+		if transport.TLSClientConfig.MinVersion == 0 {
+			transport.TLSClientConfig.MinVersion = tls.VersionTLS12
+		}
+	}
 	transport.TLSClientConfig.InsecureSkipVerify = false
 
 	// Configure connection pooling for concurrent uploads
@@ -35,14 +44,16 @@ func NewHTTPClientWithProxy(proxyURLStr string) (*http.Client, error) {
 	transport.MaxConnsPerHost = 10
 	transport.IdleConnTimeout = 90 * time.Second
 
-	// Configure proxy if provided
-	if proxyURLStr != "" {
-		proxyURL, err := url.Parse(proxyURLStr)
+	// Configure proxy if provided while preserving TLS certificate verification
+	if trimmed := strings.TrimSpace(proxyURLStr); trimmed != "" {
+		proxyURL, err := url.Parse(trimmed)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid proxy URL: %w", err)
+		}
+		if proxyURL.Scheme == "" || proxyURL.Host == "" {
+			return nil, fmt.Errorf("invalid proxy URL %q: scheme and host are required", trimmed)
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
-		transport.TLSClientConfig.InsecureSkipVerify = true
 	}
 
 	client := &http.Client{

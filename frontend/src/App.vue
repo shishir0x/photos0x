@@ -135,6 +135,7 @@ function openAccountSetup() {
 }
 
 const isScanning = ref(false)
+let scanFallbackTimer: ReturnType<typeof setTimeout> | null = null
 
 async function triggerManualScan() {
   if (isScanning.value) return
@@ -155,9 +156,11 @@ async function triggerManualScan() {
       closeButton: true,
     })
 
-    setTimeout(() => {
+    if (scanFallbackTimer) clearTimeout(scanFallbackTimer)
+    scanFallbackTimer = setTimeout(() => {
       isScanning.value = false
-    }, 2000)
+      scanFallbackTimer = null
+    }, 15000)
   } catch (err) {
     console.error('Failed to trigger scan:', err)
     isScanning.value = false
@@ -286,6 +289,24 @@ onMounted(() => {
   document.addEventListener('drop', onDrop)
   window.addEventListener('albumError', albumErrorHandler)
   window.addEventListener('uploadError', uploadErrorHandler)
+
+  Events.On('autoBackupScanComplete', (event: { data: number }) => {
+    const wasManual = isScanning.value
+    isScanning.value = false
+    if (scanFallbackTimer) {
+      clearTimeout(scanFallbackTimer)
+      scanFallbackTimer = null
+    }
+    if (wasManual) {
+      const newFiles = typeof event?.data === 'number' ? event.data : 0
+      toast.success(
+        newFiles > 0
+          ? `Scan complete: ${newFiles} new file${newFiles > 1 ? 's' : ''} queued`
+          : 'Scan complete: everything is up to date',
+        { duration: 3000, closeButton: true },
+      )
+    }
+  })
 
   // Listen for files-dropped event from backend
   Events.On('files-dropped', async (event: { data: { files: string[]; dropZone: string } }) => {

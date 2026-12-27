@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -133,22 +134,46 @@ func (m *AlbumManager) addToExistingAlbum(mediaKeys []string, albumKey string) (
 	return []string{albumKey}, nil
 }
 
+func (m *AlbumManager) cancelContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if m.cancel != nil {
+		done := make(chan struct{})
+		go func() {
+			select {
+			case <-m.cancel:
+				cancel()
+			case <-done:
+			}
+		}()
+		return ctx, func() {
+			close(done)
+			cancel()
+		}
+	}
+	return ctx, cancel
+}
+
 // addMediaWithRetry adds media to an album with retry logic
 func (m *AlbumManager) addMediaWithRetry(albumKey string, mediaKeys []string) error {
 	retryConfig := DefaultRetryConfig()
 	var lastErr error
 
 	for attempt := 0; attempt <= retryConfig.MaxRetries; attempt++ {
+		if m.isCancelled() {
+			return fmt.Errorf("cancelled during retry")
+		}
 		if attempt > 0 {
-			// Check for cancellation before retry delay
-			if m.isCancelled() {
-				return fmt.Errorf("cancelled during retry")
-			}
 			delay := CalculateBackoff(attempt-1, retryConfig)
-			time.Sleep(delay)
+			select {
+			case <-m.cancel:
+				return fmt.Errorf("cancelled during retry")
+			case <-time.After(delay):
+			}
 		}
 
-		err := m.api.AddMediaToAlbum(albumKey, mediaKeys)
+		ctx, cancel := m.cancelContext()
+		err := m.api.AddMediaToAlbumContext(ctx, albumKey, mediaKeys)
+		cancel()
 		if err == nil {
 			return nil
 		}
@@ -266,16 +291,21 @@ func (m *AlbumManager) createAlbumWithRetry(albumName string, mediaKeys []string
 	var lastErr error
 
 	for attempt := 0; attempt <= retryConfig.MaxRetries; attempt++ {
+		if m.isCancelled() {
+			return "", fmt.Errorf("cancelled during retry")
+		}
 		if attempt > 0 {
-			// Check for cancellation before retry delay
-			if m.isCancelled() {
-				return "", fmt.Errorf("cancelled during retry")
-			}
 			delay := CalculateBackoff(attempt-1, retryConfig)
-			time.Sleep(delay)
+			select {
+			case <-m.cancel:
+				return "", fmt.Errorf("cancelled during retry")
+			case <-time.After(delay):
+			}
 		}
 
-		albumKey, err := m.api.CreateAlbum(albumName, mediaKeys)
+		ctx, cancel := m.cancelContext()
+		albumKey, err := m.api.CreateAlbumContext(ctx, albumName, mediaKeys)
+		cancel()
 		if err == nil {
 			return albumKey, nil
 		}

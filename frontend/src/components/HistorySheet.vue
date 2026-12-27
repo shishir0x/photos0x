@@ -3,7 +3,6 @@ import { onMounted, ref } from 'vue'
 import {
   History,
   Trash2,
-  Download,
   ChevronDown,
   ChevronRight,
   CheckCircle2,
@@ -12,6 +11,7 @@ import {
   FileSpreadsheet,
   RefreshCw,
 } from '@lucide/vue'
+import { formatBytes } from '@/lib/utils'
 import { ConfigManager } from '../../bindings/app/core'
 import type { UploadSession } from '../../bindings/app/core/models'
 import { Button } from '@/components/ui/button'
@@ -102,14 +102,6 @@ function formatDate(timestamp: number): string {
     hour: '2-digit',
     minute: '2-digit',
   })
-}
-
-function formatBytes(bytes: number): string {
-  if (!bytes) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i]
 }
 </script>
 

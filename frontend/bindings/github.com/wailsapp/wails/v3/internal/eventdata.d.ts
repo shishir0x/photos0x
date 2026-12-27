@@ -8,6 +8,9 @@ import type { Events } from "@wailsio/runtime";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import type * as core$0 from "../../../../../app/core/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import type * as gui$0 from "../../../../../app/internal/gui/models.js";
 
 declare module "@wailsio/runtime" {
     namespace Events {
@@ -17,6 +20,7 @@ declare module "@wailsio/runtime" {
             "albumComplete": core$0.AlbumStatus;
             "albumError": core$0.AlbumError;
             "albumProgress": core$0.AlbumStatus;
+            "autoBackupStatus": gui$0.AutoBackupStatus;
             "files-dropped": core$0.FilesDroppedEvent;
             "startUpload": core$0.StartUploadEvent;
             "uploadCancel": void;

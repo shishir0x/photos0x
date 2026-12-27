@@ -174,8 +174,8 @@ class UploadManager {
     });
 
     // Handle thread status updates
-    Events.On("ThreadStatus", (event: any) => {
-      const thread: ThreadStatus = event?.data ?? event;
+    Events.On("ThreadStatus", (event: { data?: ThreadStatus } | ThreadStatus) => {
+      const thread: ThreadStatus | undefined = (event && 'data' in event ? event.data : event) as ThreadStatus | undefined;
       if (!thread) return;
       const prevThread = this.state.threads.get(thread.WorkerID);
 
@@ -192,8 +192,8 @@ class UploadManager {
     });
 
     // Handle file status updates
-    Events.On("FileStatus", (event: any) => {
-      const data: FileUploadResult = event?.data ?? event;
+    Events.On("FileStatus", (event: { data?: FileUploadResult } | FileUploadResult) => {
+      const data: FileUploadResult | undefined = (event && 'data' in event ? event.data : event) as FileUploadResult | undefined;
       if (!data) return;
       const { Path, Paths } = data;
 

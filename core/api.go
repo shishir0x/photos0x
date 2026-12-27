@@ -18,6 +18,18 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// defaultMetadataTimeout bounds non-streaming metadata, auth, commit, and album
+// RPCs so stalled sockets cannot hang a worker indefinitely. Large media PUT
+// streams intentionally use a separate context with no short timeout.
+const defaultMetadataTimeout = 45 * time.Second
+
+func withMetadataTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(ctx, defaultMetadataTimeout)
+}
+
 // PhotosCreateMediaItems is the shared commit RPC observed for both ordinary
 // images and linked Live Photos; pairing changes the request body, not the RPC.
 const photosCreateMediaItemsEndpoint = "https://photosdata-pa.googleapis.com/6439526531001121323/16538846908252377752"
@@ -38,6 +50,7 @@ type Api struct {
 	accountEmail      string
 	chunkSize         int64
 	resumeStore       ResumableUploadStore
+	rateLimiter       *UploadRateLimiter
 	saver             bool
 	useQuota          bool
 }
@@ -50,10 +63,12 @@ type AuthResponse struct {
 // ApiOptions selects the account and per-run upload policy for an API client.
 type ApiOptions struct {
 	// Account is the credential email to use; empty means the selected account.
-	Account  string
-	Proxy    string
-	Saver    bool
-	UseQuota bool
+	Account            string
+	Proxy              string
+	Saver              bool
+	UseQuota           bool
+	MaxUploadSpeedMBps float64
+	RateLimiter        *UploadRateLimiter
 }
 
 // NewApi creates a client for the account in opts using the loaded credential store.
@@ -87,6 +102,11 @@ func NewApi(opts ApiOptions) (*Api, error) {
 	api.accountEmail = email
 	api.saver = opts.Saver
 	api.useQuota = opts.UseQuota
+	if opts.RateLimiter != nil {
+		api.rateLimiter = opts.RateLimiter
+	} else if opts.MaxUploadSpeedMBps > 0 {
+		api.rateLimiter = NewUploadRateLimiter(opts.MaxUploadSpeedMBps)
+	}
 	if db, dbErr := GetAppDatabase(); dbErr == nil {
 		api.resumeStore = NewSQLiteResumableUploadStore(db)
 	}
@@ -131,6 +151,10 @@ func newAPIFromCredential(credentials string, proxy string) (*Api, error) {
 const tokenExpiryMarginSec = 300 // Refresh token 5 minutes before expiry so long uploads have full validity
 
 func (a *Api) BearerToken() (string, error) {
+	return a.BearerTokenContext(context.Background())
+}
+
+func (a *Api) BearerTokenContext(ctx context.Context) (string, error) {
 	expiryStr := a.authResponseCache["Expiry"]
 	expiry, err := strconv.ParseInt(expiryStr, 10, 64)
 	if err != nil {
@@ -138,7 +162,7 @@ func (a *Api) BearerToken() (string, error) {
 	}
 
 	if expiry <= time.Now().Unix()+tokenExpiryMarginSec {
-		resp, err := a.getAuthToken()
+		resp, err := a.getAuthTokenContext(ctx)
 		if err != nil {
 			return "", fmt.Errorf("failed to get auth token: %w", err)
 		}
@@ -152,7 +176,7 @@ func (a *Api) BearerToken() (string, error) {
 	return "", errors.New("auth response does not contain bearer token")
 }
 
-func (a *Api) getAuthToken() (map[string]string, error) {
+func (a *Api) getAuthTokenContext(ctx context.Context) (map[string]string, error) {
 	authDataValues, err := url.ParseQuery(a.authData)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse auth data: %w", err)
@@ -187,7 +211,11 @@ func (a *Api) getAuthToken() (map[string]string, error) {
 		"User-Agent":      "GoogleAuth/1.4 (Pixel XL PQ2A.190205.001); gzip",
 	}
 
-	req, err := http.NewRequest(
+	reqCtx, cancel := withMetadataTimeout(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(
+		reqCtx,
 		"POST",
 		"https://android.googleapis.com/auth",
 		strings.NewReader(authRequestData.Encode()),
@@ -247,6 +275,11 @@ func (a *Api) getAuthToken() (map[string]string, error) {
 
 // Obtain a file upload token from the Google Photos API.
 func (a *Api) GetUploadToken(shaHashB64 string, fileSize int64) (string, error) {
+	return a.GetUploadTokenContext(context.Background(), shaHashB64, fileSize)
+}
+
+// GetUploadTokenContext obtains a file upload token with context cancellation and timeout.
+func (a *Api) GetUploadTokenContext(ctx context.Context, shaHashB64 string, fileSize int64) (string, error) {
 	// Create the protobuf message
 	protoBody := generated.GetUploadToken{
 		F1:            2,
@@ -262,8 +295,11 @@ func (a *Api) GetUploadToken(shaHashB64 string, fileSize int64) (string, error) 
 		return "", fmt.Errorf("failed to marshal protobuf: %w", err)
 	}
 
+	reqCtx, cancel := withMetadataTimeout(ctx)
+	defer cancel()
+
 	// Get the bearer token
-	bearerToken, err := a.BearerToken()
+	bearerToken, err := a.BearerTokenContext(reqCtx)
 	if err != nil {
 		return "", fmt.Errorf("failed to get bearer token: %w", err)
 	}
@@ -280,7 +316,8 @@ func (a *Api) GetUploadToken(shaHashB64 string, fileSize int64) (string, error) 
 	}
 
 	// Create the request
-	req, err := http.NewRequest(
+	req, err := http.NewRequestWithContext(
+		reqCtx,
 		"POST",
 		"https://photos.googleapis.com/data/upload/uploadmedia/interactive",
 		bytes.NewReader(serializedData),
@@ -318,6 +355,11 @@ func (a *Api) GetUploadToken(shaHashB64 string, fileSize int64) (string, error) 
 
 // Check library for existing files with the hash
 func (a *Api) FindRemoteMediaByHash(shaHash []byte) (string, error) {
+	return a.FindRemoteMediaByHashContext(context.Background(), shaHash)
+}
+
+// FindRemoteMediaByHashContext checks the library for existing files with the hash.
+func (a *Api) FindRemoteMediaByHashContext(ctx context.Context, shaHash []byte) (string, error) {
 	// Create the protobuf message
 
 	// Create and initialize the protobuf message with all required nested structures
@@ -336,8 +378,11 @@ func (a *Api) FindRemoteMediaByHash(shaHash []byte) (string, error) {
 		return "", fmt.Errorf("failed to marshal protobuf: %w", err)
 	}
 
+	reqCtx, cancel := withMetadataTimeout(ctx)
+	defer cancel()
+
 	// Get the bearer token
-	bearerToken, err := a.BearerToken()
+	bearerToken, err := a.BearerTokenContext(reqCtx)
 	if err != nil {
 		return "", fmt.Errorf("failed to get bearer token: %w", err)
 	}
@@ -352,7 +397,8 @@ func (a *Api) FindRemoteMediaByHash(shaHash []byte) (string, error) {
 	}
 
 	// Create the request
-	req, err := http.NewRequest(
+	req, err := http.NewRequestWithContext(
+		reqCtx,
 		"POST",
 		"https://photosdata-pa.googleapis.com/6439526531001121323/5084965799730810217",
 		bytes.NewReader(serializedData),
@@ -442,7 +488,7 @@ func (a *Api) UploadFileWithProgress(ctx context.Context, filePath string, sha1H
 		// Acquire a fresh upload token for every attempt.
 		// Re-using a token whose session was partially written or expired
 		// causes Google's Scotty server to reject subsequent PUTs with 4xx.
-		uploadToken, err := a.GetUploadToken(sha1HashB64, fileSize)
+		uploadToken, err := a.GetUploadTokenContext(ctx, sha1HashB64, fileSize)
 		if err != nil {
 			// Token acquisition failure is always retryable (auth glitch, etc.)
 			lastErr = fmt.Errorf("failed to acquire upload token (attempt %d): %w", attemptNum, err)
@@ -517,7 +563,8 @@ func (a *Api) doUploadRequest(ctx context.Context, uploadURL string, reader io.R
 	// Wrap reader in NopCloser so the HTTP transport's implicit body.Close()
 	// call does not close the underlying *os.File. The caller owns the file
 	// lifecycle and closes it explicitly after this function returns.
-	req, err := http.NewRequestWithContext(ctx, "PUT", uploadURL, io.NopCloser(reader))
+	limitedReader := newRateLimitedReader(ctx, reader, a.rateLimiter)
+	req, err := http.NewRequestWithContext(ctx, "PUT", uploadURL, io.NopCloser(limitedReader))
 	if err != nil {
 		return ScottyFinalizeToken{}, 0, fmt.Errorf("error creating request: %w", err)
 	}
@@ -528,7 +575,7 @@ func (a *Api) doUploadRequest(ctx context.Context, uploadURL string, reader io.R
 	// on large transfers.
 	req.ContentLength = fileSize
 
-	bearerToken, err := a.BearerToken()
+	bearerToken, err := a.BearerTokenContext(ctx)
 	if err != nil {
 		return ScottyFinalizeToken{}, 0, fmt.Errorf("failed to get bearer token: %w", err)
 	}
@@ -580,6 +627,17 @@ func (a *Api) CommitUpload(
 	sha1Hash []byte,
 	uploadTimestamp int64,
 ) (string, error) {
+	return a.CommitUploadContext(context.Background(), uploadResponseDecoded, fileName, sha1Hash, uploadTimestamp)
+}
+
+// CommitUploadContext commits the upload to Google Photos with context cancellation and timeout.
+func (a *Api) CommitUploadContext(
+	ctx context.Context,
+	uploadResponseDecoded *generated.CommitToken,
+	fileName string,
+	sha1Hash []byte,
+	uploadTimestamp int64,
+) (string, error) {
 	if uploadTimestamp == 0 {
 		uploadTimestamp = time.Now().Unix()
 	}
@@ -626,41 +684,62 @@ func (a *Api) CommitUpload(
 		return "", fmt.Errorf("failed to marshal protobuf: %w", err)
 	}
 
-	return a.commitSerialized(serializedData)
+	return a.commitSerialized(ctx, serializedData)
 }
 
 func (a *Api) CommitLivePhoto(input LivePhotoCreateRequest) (string, error) {
+	return a.CommitLivePhotoContext(context.Background(), input)
+}
+
+func (a *Api) CommitLivePhotoContext(ctx context.Context, input LivePhotoCreateRequest) (string, error) {
 	serializedData, err := BuildLivePhotoCreateMediaItemsRequest(input)
 	if err != nil {
 		return "", fmt.Errorf("build Live Photo create request: %w", err)
 	}
-	return a.commitSerialized(serializedData)
+	return a.commitSerialized(ctx, serializedData)
 }
 
 func (a *Api) ReconcileLivePhoto(input LivePhotoReconcileRequest) (string, error) {
+	return a.ReconcileLivePhotoContext(context.Background(), input)
+}
+
+func (a *Api) ReconcileLivePhotoContext(ctx context.Context, input LivePhotoReconcileRequest) (string, error) {
 	serializedData, err := BuildLivePhotoReconcileMediaItemsRequest(input)
 	if err != nil {
 		return "", fmt.Errorf("build Live Photo reconcile request: %w", err)
 	}
-	return a.commitSerialized(serializedData)
+	return a.commitSerialized(ctx, serializedData)
 }
 
-func (a *Api) commitSerialized(serializedData []byte) (string, error) {
+func (a *Api) commitSerialized(ctx context.Context, serializedData []byte) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	retryConfig := RetryConfig{MaxRetries: 0}
 	if a.commitRetryConfig != nil {
 		retryConfig = *a.commitRetryConfig
 	}
 	var lastErr error
 	for attempt := 0; attempt <= retryConfig.MaxRetries; attempt++ {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		if attempt > 0 {
 			delay := CalculateBackoff(attempt-1, retryConfig)
-			time.Sleep(delay)
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(delay):
+			}
 		}
-		mediaKey, retryable, err := a.doCommitRequest(serializedData)
+		mediaKey, retryable, err := a.doCommitRequest(ctx, serializedData)
 		if err == nil {
 			return mediaKey, nil
 		}
 		lastErr = err
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		if !retryable {
 			return "", fmt.Errorf("commit failed after %d attempt(s): %w", attempt+1, lastErr)
 		}
@@ -671,10 +750,13 @@ func (a *Api) commitSerialized(serializedData []byte) (string, error) {
 	return "", fmt.Errorf("commit failed after %d attempts: %w", retryConfig.MaxRetries+1, lastErr)
 }
 
-func (a *Api) doCommitRequest(serializedData []byte) (mediaKey string, retryable bool, err error) {
-	bearerToken, err := a.BearerToken()
+func (a *Api) doCommitRequest(ctx context.Context, serializedData []byte) (mediaKey string, retryable bool, err error) {
+	reqCtx, cancel := withMetadataTimeout(ctx)
+	defer cancel()
+
+	bearerToken, err := a.BearerTokenContext(reqCtx)
 	if err != nil {
-		return "", true, fmt.Errorf("failed to get bearer token: %w", err)
+		return "", ctx.Err() == nil, fmt.Errorf("failed to get bearer token: %w", err)
 	}
 
 	headers := map[string]string{
@@ -691,7 +773,7 @@ func (a *Api) doCommitRequest(serializedData []byte) (mediaKey string, retryable
 	if endpoint == "" {
 		endpoint = photosCreateMediaItemsEndpoint
 	}
-	req, err := http.NewRequest("POST", endpoint, bytes.NewReader(serializedData))
+	req, err := http.NewRequestWithContext(reqCtx, "POST", endpoint, bytes.NewReader(serializedData))
 	if err != nil {
 		return "", false, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -743,6 +825,11 @@ func parseCreateMediaItemsResponse(responseBytes []byte) (string, error) {
 // CreateAlbum creates a new album with the given name and initial media items.
 // Returns the album media key for subsequent AddMediaToAlbum calls.
 func (a *Api) CreateAlbum(albumName string, mediaKeys []string) (string, error) {
+	return a.CreateAlbumContext(context.Background(), albumName, mediaKeys)
+}
+
+// CreateAlbumContext creates a new album with context cancellation and timeout.
+func (a *Api) CreateAlbumContext(ctx context.Context, albumName string, mediaKeys []string) (string, error) {
 	// Build media keys structure
 	protoMediaKeys := make([]*generated.CreateAlbumField4Type, len(mediaKeys))
 	for i, key := range mediaKeys {
@@ -774,8 +861,11 @@ func (a *Api) CreateAlbum(albumName string, mediaKeys []string) (string, error) 
 		return "", fmt.Errorf("failed to marshal protobuf: %w", err)
 	}
 
+	reqCtx, cancel := withMetadataTimeout(ctx)
+	defer cancel()
+
 	// Get the bearer token
-	bearerToken, err := a.BearerToken()
+	bearerToken, err := a.BearerTokenContext(reqCtx)
 	if err != nil {
 		return "", fmt.Errorf("failed to get bearer token: %w", err)
 	}
@@ -792,7 +882,8 @@ func (a *Api) CreateAlbum(albumName string, mediaKeys []string) (string, error) 
 	}
 
 	// Create the request
-	req, err := http.NewRequest(
+	req, err := http.NewRequestWithContext(
+		reqCtx,
 		"POST",
 		"https://photosdata-pa.googleapis.com/6439526531001121323/8386163679468898444",
 		bytes.NewReader(serializedData),
@@ -845,6 +936,11 @@ func (a *Api) CreateAlbum(albumName string, mediaKeys []string) (string, error) 
 
 // AddMediaToAlbum adds media items to an existing album.
 func (a *Api) AddMediaToAlbum(albumMediaKey string, mediaKeys []string) error {
+	return a.AddMediaToAlbumContext(context.Background(), albumMediaKey, mediaKeys)
+}
+
+// AddMediaToAlbumContext adds media items to an existing album with context cancellation and timeout.
+func (a *Api) AddMediaToAlbumContext(ctx context.Context, albumMediaKey string, mediaKeys []string) error {
 	// Create the protobuf message
 	protoBody := generated.AddMediaToAlbum{
 		MediaKeys:     mediaKeys,
@@ -864,8 +960,11 @@ func (a *Api) AddMediaToAlbum(albumMediaKey string, mediaKeys []string) error {
 		return fmt.Errorf("failed to marshal protobuf: %w", err)
 	}
 
+	reqCtx, cancel := withMetadataTimeout(ctx)
+	defer cancel()
+
 	// Get the bearer token
-	bearerToken, err := a.BearerToken()
+	bearerToken, err := a.BearerTokenContext(reqCtx)
 	if err != nil {
 		return fmt.Errorf("failed to get bearer token: %w", err)
 	}
@@ -882,7 +981,8 @@ func (a *Api) AddMediaToAlbum(albumMediaKey string, mediaKeys []string) error {
 	}
 
 	// Create the request
-	req, err := http.NewRequest(
+	req, err := http.NewRequestWithContext(
+		reqCtx,
 		"POST",
 		"https://photosdata-pa.googleapis.com/6439526531001121323/484917746253879292",
 		bytes.NewReader(serializedData),

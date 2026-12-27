@@ -12,8 +12,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var activeUploadRunCount atomic.Int32
+
+// IsAnyUploadRunning reports whether any UploadManager batch is currently active.
+func IsAnyUploadRunning() bool {
+	return activeUploadRunCount.Load() > 0
+}
 
 // FilesDroppedEvent is emitted when files are dropped on any drop zone
 type FilesDroppedEvent struct {
@@ -218,6 +226,7 @@ type FileUploadResult struct {
 	ErrorMessage string   `json:"ErrorMessage"`
 	Path         string   `json:"Path"`
 	Paths        []string `json:"Paths"`
+	Size         int64    `json:"-"`
 }
 
 type ThreadStatus struct {
@@ -243,11 +252,15 @@ func (m *UploadManager) Upload(paths []string, opts UploadOptions) bool {
 		return false
 	}
 	m.running = true
+	activeUploadRunCount.Add(1)
 	m.cancel = make(chan struct{})
 	m.canceled = false
 	m.pauseMu.Lock()
 	m.paused = false
 	m.pauseMu.Unlock()
+	if opts.MaxUploadSpeedMBps > 0 && opts.Api.RateLimiter == nil {
+		opts.Api.RateLimiter = NewUploadRateLimiter(opts.MaxUploadSpeedMBps)
+	}
 	m.apiOptions = opts.Api
 	m.mu.Unlock()
 
@@ -370,9 +383,11 @@ func (m *UploadManager) Upload(paths []string, opts UploadOptions) bool {
 				}
 			}
 
-			var fileSize int64
-			if info, err := os.Stat(result.Path); err == nil {
-				fileSize = info.Size()
+			fileSize := result.Size
+			if fileSize <= 0 {
+				if info, err := os.Stat(result.Path); err == nil {
+					fileSize = info.Size()
+				}
 			}
 
 			sessionItems = append(sessionItems, UploadSessionItem{
@@ -429,6 +444,7 @@ func (m *UploadManager) finish() {
 	m.mu.Lock()
 	m.running = false
 	m.mu.Unlock()
+	activeUploadRunCount.Add(-1)
 }
 
 func (m *UploadManager) reportPreflight(uploadItemCount int, warnings []PreflightWarning) {
@@ -527,6 +543,7 @@ func (m *UploadManager) handleAlbumCreation(uploads map[string]string, albumName
 }
 
 // createAlbumsFromDirectories creates albums based on parent directory names (AUTO mode)
+// using bounded concurrency so multi-folder batches finish faster without triggering API rate limits.
 func (m *UploadManager) createAlbumsFromDirectories(albumManager *AlbumManager, uploads map[string]string) {
 	// Group media keys by parent directory
 	mediaKeysByDir := make(map[string][]string)
@@ -536,24 +553,41 @@ func (m *UploadManager) createAlbumsFromDirectories(albumManager *AlbumManager, 
 		mediaKeysByDir[parentDir] = append(mediaKeysByDir[parentDir], mediaKey)
 	}
 
-	// Create an album for each directory
-	for dirPath, mediaKeys := range mediaKeysByDir {
-		albumName := filepath.Base(dirPath)
-		if albumName == "" || albumName == "." {
-			albumName = "Uploads"
-		}
+	const maxAlbumConcurrency = 2
+	sem := make(chan struct{}, maxAlbumConcurrency)
+	var wg sync.WaitGroup
 
-		albumKeys, err := albumManager.AddToAlbum(mediaKeys, albumName)
-		if err != nil {
-			m.logger.Error(fmt.Sprintf("failed to create album '%s': %v", albumName, err))
-			m.reporter.AlbumError(AlbumError{
-				AlbumName: albumName,
-				Error:     err.Error(),
-			})
-			continue
+	for dirPath, mediaKeys := range mediaKeysByDir {
+		if m.isCancelled() {
+			break
 		}
-		m.logger.Info(fmt.Sprintf("created album '%s' with %d items, album keys: %v", albumName, len(mediaKeys), albumKeys))
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(dir string, keys []string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			if m.isCancelled() {
+				return
+			}
+			albumName := filepath.Base(dir)
+			if albumName == "" || albumName == "." {
+				albumName = "Uploads"
+			}
+
+			albumKeys, err := albumManager.AddToAlbum(keys, albumName)
+			if err != nil {
+				m.logger.Error(fmt.Sprintf("failed to create album '%s': %v", albumName, err))
+				m.reporter.AlbumError(AlbumError{
+					AlbumName: albumName,
+					Error:     err.Error(),
+				})
+				return
+			}
+			m.logger.Info(fmt.Sprintf("created album '%s' with %d items, album keys: %v", albumName, len(keys), albumKeys))
+		}(dirPath, mediaKeys)
 	}
+	wg.Wait()
 }
 
 var supportedVideoFormats = map[string]bool{
@@ -728,12 +762,14 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 	fileName := filepath.Base(filePath)
 	mediakey := ""
 
+	fileInfo, err := os.Stat(filePath)
+	if err != nil {
+		return "", fmt.Errorf("error getting file info: %w", err)
+	}
+
 	// Determine the timestamp to use for the upload.
 	// Default to file mtime, but allow filename-based timestamp to take precedence if enabled.
-	var uploadTimestamp int64
-	if info, err := os.Stat(filePath); err == nil {
-		uploadTimestamp = info.ModTime().Unix()
-	}
+	uploadTimestamp := fileInfo.ModTime().Unix()
 	if opts.SetDateFromFilename {
 		if t, ok := parseTimestampFromFilename(filePath); ok {
 			uploadTimestamp = t.Unix()
@@ -769,7 +805,7 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 			Message:   "Checking if file exists in library...",
 		})
 
-		mediakey, err = api.FindRemoteMediaByHash(sha1_hash_bytes)
+		mediakey, err = api.FindRemoteMediaByHashContext(ctx, sha1_hash_bytes)
 		if err != nil {
 			// Non-fatal: log via callback and continue with upload
 			reporter.ThreadStatus(ThreadStatus{
@@ -799,11 +835,6 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 		}
 	}
 
-	fileInfo, err := os.Stat(filePath)
-	if err != nil {
-		return "", fmt.Errorf("error getting file info: %w", err)
-	}
-
 	// Stage 3: Uploading
 	fileSize := fileInfo.Size()
 	reporter.ThreadStatus(ThreadStatus{
@@ -818,9 +849,19 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 	})
 
 	// Create progress callback for upload
+	firstProgress := true
+	resumedFrom := int64(0)
 	progressCallback := func(bytesUploaded, bytesTotal int64, attempt int) {
+		if firstProgress {
+			firstProgress = false
+			if bytesUploaded > 0 {
+				resumedFrom = bytesUploaded
+			}
+		}
 		var message string
 		switch {
+		case attempt == 1 && resumedFrom > 0:
+			message = fmt.Sprintf("Resuming from %s...", formatByteCount(resumedFrom))
 		case attempt == 1:
 			message = "Uploading..."
 		case bytesUploaded == 0:
@@ -867,7 +908,7 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 		Message:   "Committing upload...",
 	})
 
-	mediaKey, err := api.CommitUpload(commitToken, fileInfo.Name(), sha1_hash_bytes, uploadTimestamp)
+	mediaKey, err := api.CommitUploadContext(ctx, commitToken, fileInfo.Name(), sha1_hash_bytes, uploadTimestamp)
 	if err != nil {
 		return "", fmt.Errorf("error committing file: %w", err)
 	}
@@ -904,6 +945,25 @@ func (m *UploadManager) runWorker(workerID int, workChan <-chan UploadWorkItem, 
 			Status:   "error",
 			Message:  fmt.Sprintf("Failed to initialize API: %v", err),
 		})
+		// Drain remaining work items so every queued file reaches a terminal state
+		// and the batch result collector never stalls with missing items.
+		for item := range workChan {
+			path := uploadWorkPrimaryPath(item)
+			paths := uploadWorkPaths(item)
+			if opts.OnFileFailed != nil {
+				for _, p := range paths {
+					opts.OnFileFailed(p, err)
+				}
+			}
+			results <- FileUploadResult{
+				IsError:      true,
+				IsLivePhoto:  item.Kind == UploadWorkLivePhoto,
+				Error:        err,
+				ErrorMessage: err.Error(),
+				Path:         path,
+				Paths:        paths,
+			}
+		}
 		return
 	}
 
@@ -918,29 +978,54 @@ func (m *UploadManager) runWorker(workerID int, workChan <-chan UploadWorkItem, 
 			})
 			return // Stop if cancellation is requested
 		default:
-			ctx, cancelUpload := context.WithCancel(context.Background())
-			path := uploadWorkPrimaryPath(item)
-			paths := uploadWorkPaths(item)
+			m.processWorkerItem(workerID, cancel, api, item, results, opts)
+		}
+	}
 
-			active := &activeWorkerUpload{
-				workerID: workerID,
-				paths:    paths,
-				cancel:   cancelUpload,
-			}
-			m.activeUploads.Store(workerID, active)
+	// Emit idle status when worker finishes all files
+	m.reporter.ThreadStatus(ThreadStatus{
+		WorkerID: workerID,
+		Status:   "idle",
+		Message:  "Finished",
+	})
+}
 
-			go func() {
-				select {
-				case <-cancel:
-					cancelUpload()
-				case <-ctx.Done():
-					// Upload completed or context cancelled
-				}
-			}()
+// processWorkerItem executes a single queued item with a scoped context and
+// guaranteed cleanup of both the context and cancellation watcher goroutine.
+func (m *UploadManager) processWorkerItem(
+	workerID int,
+	batchCancel <-chan struct{},
+	api *Api,
+	item UploadWorkItem,
+	results chan<- FileUploadResult,
+	opts UploadOptions,
+) {
+	ctx, cancelUpload := context.WithCancel(context.Background())
+	defer cancelUpload()
 
-			isLivePhoto := item.Kind == UploadWorkLivePhoto
-			mediaKey, skipped, err := uploadWorkItem(ctx, api, item, opts, workerID, m.reporter)
-			m.activeUploads.Delete(workerID)
+	path := uploadWorkPrimaryPath(item)
+	paths := uploadWorkPaths(item)
+
+	active := &activeWorkerUpload{
+		workerID: workerID,
+		paths:    paths,
+		cancel:   cancelUpload,
+	}
+	m.activeUploads.Store(workerID, active)
+	defer m.activeUploads.Delete(workerID)
+
+	watcherDone := make(chan struct{})
+	defer close(watcherDone)
+	go func() {
+		select {
+		case <-batchCancel:
+			cancelUpload()
+		case <-watcherDone:
+		}
+	}()
+
+	isLivePhoto := item.Kind == UploadWorkLivePhoto
+	mediaKey, skipped, err := uploadWorkItem(ctx, api, item, opts, workerID, m.reporter)
 
 			// Check if this specific file was individually cancelled by user
 			cancelledByUser := false
@@ -1040,22 +1125,11 @@ func (m *UploadManager) runWorker(workerID int, workChan <-chan UploadWorkItem, 
 					})
 				}
 			}
-			cancelUpload()
-
-			// Mark as idle after completing file
-			m.reporter.ThreadStatus(ThreadStatus{
-				WorkerID: workerID,
-				Status:   "idle",
-				Message:  "Waiting for next file...",
-			})
-		}
-	}
-
-	// Final idle status when no more work
+	// Mark as idle after completing file
 	m.reporter.ThreadStatus(ThreadStatus{
 		WorkerID: workerID,
 		Status:   "idle",
-		Message:  "Finished",
+		Message:  "Waiting for next file...",
 	})
 }
 
