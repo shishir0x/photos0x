@@ -215,6 +215,42 @@ func runMigrations(db *sql.DB) error {
 		}
 	}
 
+	// Migration 4: resumable_uploads table for chunked upload resume state
+	var hasResumableUploads bool
+	var ruTblName string
+	_ = db.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name='resumable_uploads';").Scan(&ruTblName)
+	if ruTblName == "resumable_uploads" {
+		hasResumableUploads = true
+	}
+
+	if currentVersion < 4 || !hasResumableUploads {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		_, err = tx.Exec(`
+			CREATE TABLE IF NOT EXISTS resumable_uploads (
+				sha1_b64 TEXT NOT NULL,
+				file_size INTEGER NOT NULL,
+				account TEXT NOT NULL DEFAULT '',
+				upload_token TEXT NOT NULL,
+				bytes_uploaded INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (sha1_b64, file_size, account)
+			);
+			INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (4, unixepoch());
+		`)
+		if err != nil {
+			return fmt.Errorf("migration resumable_uploads failed: %w", err)
+		}
+
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("failed to commit resumable_uploads migration: %w", err)
+		}
+	}
+
 	return nil
 }
 

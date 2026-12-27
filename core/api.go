@@ -35,6 +35,9 @@ type Api struct {
 	commitEndpoint    string
 	commitRetryConfig *RetryConfig
 	uploadRetryConfig *RetryConfig
+	accountEmail      string
+	chunkSize         int64
+	resumeStore       ResumableUploadStore
 	saver             bool
 	useQuota          bool
 }
@@ -81,8 +84,12 @@ func NewApi(opts ApiOptions) (*Api, error) {
 	if err != nil {
 		return nil, err
 	}
+	api.accountEmail = email
 	api.saver = opts.Saver
 	api.useQuota = opts.UseQuota
+	if db, dbErr := GetAppDatabase(); dbErr == nil {
+		api.resumeStore = NewSQLiteResumableUploadStore(db)
+	}
 	return api, nil
 }
 
@@ -404,6 +411,10 @@ func (a *Api) UploadFile(ctx context.Context, filePath string, sha1HashB64 strin
 // both to declare the hash to the server and to create each upload session.
 // fileSize is the exact byte count of the file.
 func (a *Api) UploadFileWithProgress(ctx context.Context, filePath string, sha1HashB64 string, fileSize int64, onProgress UploadProgressCallback) (ScottyFinalizeToken, error) {
+	if fileSize > a.effectiveChunkSize() {
+		return a.uploadChunkedWithResume(ctx, filePath, sha1HashB64, fileSize, onProgress)
+	}
+
 	retryConfig := RetryConfig{MaxRetries: 0}
 	if a.uploadRetryConfig != nil {
 		retryConfig = *a.uploadRetryConfig
