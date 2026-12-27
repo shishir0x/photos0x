@@ -123,6 +123,11 @@ onMounted(async () => {
     })
 })
 
+function isDialogCancelled(e: unknown): boolean {
+    const msg = e instanceof Error ? e.message : String(e)
+    return /cancell?ed by user/i.test(msg)
+}
+
 async function addFolder() {
     addFolderError.value = ''
     try {
@@ -141,6 +146,7 @@ async function addFolder() {
             Events.Emit('restartAutoBackup', null)
         }
     } catch (e: unknown) {
+        if (isDialogCancelled(e)) return
         addFolderError.value = e instanceof Error ? e.message : String(e)
     }
 }
@@ -310,6 +316,7 @@ async function runBackupPreview() {
         previewLoading.value = true
         previewResult.value = await ConfigManager.PreviewBackupFolder(folderPath)
     } catch (e: unknown) {
+        if (isDialogCancelled(e)) return
         previewError.value = e instanceof Error ? e.message : String(e)
     } finally {
         previewLoading.value = false
