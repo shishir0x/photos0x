@@ -106,7 +106,7 @@ function formatDate(timestamp: number): string {
 </script>
 
 <template>
-  <div class="flex flex-col h-[520px] max-h-[85vh] p-4 text-foreground select-none">
+  <div class="flex flex-col h-[80vh] max-h-[85vh] w-full max-w-3xl mx-auto p-4 text-foreground select-none">
     <!-- Header -->
     <div class="flex items-center justify-between pb-3 border-b">
       <div class="flex items-center gap-2">
@@ -139,7 +139,7 @@ function formatDate(timestamp: number): string {
     </div>
 
     <!-- Content -->
-    <ScrollArea class="flex-1 mt-3 pr-2">
+    <ScrollArea class="flex-1 min-h-0 mt-3 pr-2">
       <div v-if="loading && sessions.length === 0" class="flex items-center justify-center h-40 text-xs text-muted-foreground">
         Loading sessions...
       </div>
@@ -215,7 +215,7 @@ function formatDate(timestamp: number): string {
 
             <div
               v-else-if="sessionDetailsMap.get(session.id)?.items?.length"
-              class="max-h-40 overflow-y-auto space-y-1 pr-1 text-[11px]"
+              class="max-h-[40vh] overflow-y-auto space-y-1 pr-1 text-[11px]"
             >
               <div
                 v-for="item in sessionDetailsMap.get(session.id)!.items"
