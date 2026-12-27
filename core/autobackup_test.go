@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -177,20 +178,27 @@ func TestFolderDeduplicationCaseSensitivity(t *testing.T) {
 		t.Fatalf("expected redundant path to be de-duplicated, got count %d", len(list2))
 	}
 
-	// On Windows, test different casing: e.g. lowercase
-	lowerFolder := strings.ToLower(folder)
-	list3, err := mgr.AddAutoBackupFolder(lowerFolder)
-	if err != nil {
-		t.Fatalf("unexpected error adding lowercase folder: %v", err)
-	}
-	if len(list3) != 1 {
-		t.Fatalf("expected case-insensitive duplicate rejection on Windows, got count %d", len(list3))
-	}
+	if runtime.GOOS == "windows" {
+		// On Windows, test different casing: e.g. lowercase
+		lowerFolder := strings.ToLower(folder)
+		list3, err := mgr.AddAutoBackupFolder(lowerFolder)
+		if err != nil {
+			t.Fatalf("unexpected error adding lowercase folder: %v", err)
+		}
+		if len(list3) != 1 {
+			t.Fatalf("expected case-insensitive duplicate rejection on Windows, got count %d", len(list3))
+		}
 
-	// Remove folder using lowercase path
-	remaining := mgr.RemoveAutoBackupFolder(lowerFolder)
-	if len(remaining) != 0 {
-		t.Fatalf("expected 0 folders after removal with different casing, got %v", remaining)
+		// Remove folder using lowercase path
+		remaining := mgr.RemoveAutoBackupFolder(lowerFolder)
+		if len(remaining) != 0 {
+			t.Fatalf("expected 0 folders after removal with different casing, got %v", remaining)
+		}
+	} else {
+		remaining := mgr.RemoveAutoBackupFolder(folder)
+		if len(remaining) != 0 {
+			t.Fatalf("expected 0 folders after removal, got %v", remaining)
+		}
 	}
 }
 

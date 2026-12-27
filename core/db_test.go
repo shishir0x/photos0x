@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -121,10 +122,12 @@ func TestAutoBackupHistorySQLite(t *testing.T) {
 		t.Fatalf("expected count 1, got %d", h2.Count())
 	}
 
-	// Test case-insensitive lookup on Windows
-	lowerPath := strings.ToLower(testFile)
-	if !h2.IsUploaded(lowerPath, fi.Size(), fi.ModTime().Unix()) {
-		t.Fatal("expected lowercase path lookup to succeed")
+	if runtime.GOOS == "windows" {
+		// Test case-insensitive lookup on Windows
+		lowerPath := strings.ToLower(testFile)
+		if !h2.IsUploaded(lowerPath, fi.Size(), fi.ModTime().Unix()) {
+			t.Fatal("expected lowercase path lookup to succeed")
+		}
 	}
 
 	// Invalidate removes record
@@ -293,7 +296,10 @@ func TestMigrateDuplicateNormalizedPaths(t *testing.T) {
 
 	jsonPath := filepath.Join(tempDir, "dups.json")
 	p1 := filepath.Join(tempDir, "TestPic.jpg")
-	p2 := strings.ToLower(p1)
+	p2 := filepath.Join(tempDir, ".", "TestPic.jpg")
+	if runtime.GOOS == "windows" {
+		p2 = strings.ToLower(p1)
+	}
 
 	// Construct JSON with distinct keys that normalize to the same path
 	content := fmt.Sprintf(`{
