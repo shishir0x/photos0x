@@ -1,9 +1,11 @@
 {
 	"fixed": {
-		"file_version": "0.13.1"
+		"file_version": "0.13.1",
+		"product_version": "0.13.1"
 	},
 	"info": {
-		"0000": {
+		"0409": {
+			"FileVersion": "0.13.1",
 			"ProductVersion": "0.13.1",
 			"CompanyName": "shishir0x",
 			"FileDescription": "Google Photos Unofficial Client",
